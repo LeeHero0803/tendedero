@@ -23,6 +23,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hotKey: HotKey?
     private var cancellables = Set<AnyCancellable>()
     private var mouseTimer: Timer?
+    private var pendingSlide: DispatchWorkItem?
+    private var pendingOrderOut: DispatchWorkItem?
 
     /// Whether the panel is ordered in. It can be in and still tucked away
     /// above the top edge, like an auto-hiding Dock.
@@ -126,7 +128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         workspace.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification,
                               object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.synchronizeSpace()
+                self?.spaceDidChange()
                 // Full-screen/menu-bar geometry may settle after the notification.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { self?.synchronizeSpace() }
             }
@@ -175,7 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         safetyWatcher?.stop()
         safetyWatcher = nil
         watcher = ScreenshotWatcher(
-            onNew: { [weak self] url in self?.hangCapture(url) },
+            onNew: { [weak self] url in self?.hangWatchedFile(url) },
             onChange: { [weak self] in self?.line.prune() })
         watcher.start()
         if Inbox.isEnabled, watcher.folder.standardizedFileURL != ScreenshotWatcher.desktop.standardizedFileURL {
@@ -183,7 +185,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 folder: ScreenshotWatcher.desktop,
                 onNew: { [weak self] url in
                     log.notice("Screenshot landed on the Desktop despite inbox mode: \(url.lastPathComponent, privacy: .public)")
-                    self?.hangCapture(url)
+                    self?.hangWatchedFile(url)
                 },
                 onChange: { [weak self] in self?.line.prune() })
             safety.start()
@@ -196,7 +198,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for folder in Self.extraFolders {
             let extra = ScreenshotWatcher(
                 folder: folder, anyImage: true,
-                onNew: { [weak self] url in self?.hangCapture(url) },
+                onNew: { [weak self] url in self?.hangWatchedFile(url) },
                 onChange: { [weak self] in self?.line.prune() })
             extra.start()
             folderWatchers.append(extra)
@@ -310,9 +312,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: The capture flying to the line
 
+    private func hangWatchedFile(_ url: URL) {
+        // macOS marks screenshots with an xattr. Recordings have no tag and
+        // the watcher only accepts them in the dedicated capture inbox.
+        hangCapture(url, copyOnHang: isRecording(url) || ScreenshotWatcher.isScreenCapture(url))
+    }
+
     /// A new screenshot lifts off from where it was taken and flies to its
     /// place on the line. Without a known capture area it simply drops in.
-    private func hangCapture(_ url: URL) {
+    private func hangCapture(_ url: URL, copyOnHang: Bool = false) {
         let from = captureRect(of: url)
         let screen = from.flatMap { from in
             NSScreen.screens.first { NSMouseInRect(CGPoint(x: from.midX, y: from.midY), $0.frame, false) }
@@ -326,6 +334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             itemsChanged()
             return
         }
+        if copyOnHang { line.copy(id) }
         guard let from else { return }
         // Let the line come down and lay out before measuring the landing spot.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
@@ -376,18 +385,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                       width: size.width, height: size.height)
     }
 
-    /// NSScreen identifies a physical display, not its currently active Space.
-    /// Reconcile geometry and ordering even when the display itself did not change.
-    private func synchronizeSpace() {
+    private func spaceDidChange() {
         hotZoneSince = nil
-        menuBarSuppressed = false
         awaySince = nil
+        menuBarSuppressed = false
+        // When the pointer rides the trigger across Spaces, the destination
+        // should get its own hover entrance, starting above the menu bar.
+        if isRevealed, Self.opensFromMenuBar, !GrabView.isDragging, !GrabView.isShowingMenu,
+           let screen = LinePanel.screenUnderPointer(),
+           NSMouseInRect(NSEvent.mouseLocation, Self.hoverTriggerBand(of: screen), false) {
+            panel.orderOut(nil)
+            var snap = Transaction()
+            snap.disablesAnimations = true
+            withTransaction(snap) { setRevealed(false) }
+        }
+        synchronizeSpace()
+    }
+
+    private func synchronizeSpace() {
         // Do not relocate the source panel in the middle of an active drag/menu.
         if !GrabView.isDragging && !GrabView.isShowingMenu {
             panel.placeOnScreen(LinePanel.screenUnderPointer())
             updateCapacity()
         }
         refresh()
+        if isPresent && isRevealed { panel.showOnCurrentSpace() }
     }
 
     /// Decides whether the panel is ordered in at all: something to show,
@@ -408,18 +430,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func present() {
         isPresent = true
         panel.alphaValue = 1
-        // The window itself only comes in while the line is down; see setRevealed.
-        if isRevealed { panel.showOnCurrentSpace() }
     }
 
     private func dismiss() {
         guard isPresent else { return }
         isPresent = false
         setRevealed(false)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-            guard let self, !self.isPresent else { return }
-            self.panel.orderOut(nil)
-        }
     }
 
     private func reveal(pinned: Bool = false, peekFor seconds: TimeInterval = 0) {
@@ -437,21 +453,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         isRevealed = on
-        line.revealed = on
-        // It always comes down showing the newest.
-        if on { line.scroll = 0 }
-        // Tucked away, the line leaves no window behind: an invisible strip
-        // over the top of the screen would still sit above other apps for
-        // anything that checks what is on top, like screen automation.
+        pendingSlide?.cancel()
+        pendingSlide = nil
+        pendingOrderOut?.cancel()
+        pendingOrderOut = nil
         if on {
-            if isPresent { panel.showOnCurrentSpace() }
-        } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                guard let self, !self.isRevealed else { return }
-                self.panel.orderOut(nil)
+            let needsFirstFrame = !panel.isVisible || !panel.isOnActiveSpace
+            panel.showOnCurrentSpace()
+            line.scroll = 0
+            if needsFirstFrame {
+                // An ordered-out hosting view may not have drawn its tucked
+                // state. Commit it before SwiftUI gets the slide's end value.
+                panel.displayIfNeeded()
+                CATransaction.flush()
+                let slide = DispatchWorkItem { [weak self] in self?.line.revealed = true }
+                pendingSlide = slide
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / 60, execute: slide)
+            } else {
+                line.revealed = true
             }
-        }
-        if !on {
+        } else {
+            line.revealed = false
+            // Only this particular retract may order the window out. A quick
+            // reopen followed by another retract starts a new animation.
+            let work = DispatchWorkItem { [weak self] in self?.panel.orderOut(nil) }
+            pendingOrderOut = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
             manualReveal = false
             pinned = false
             peekUntil = .distantPast
@@ -468,7 +495,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 refresh()
             }
         } else {
-            setRevealed(false)
             manualReveal = true
             keepOpen = true
             wanted = true
@@ -494,10 +520,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.ignoresMouseEvents = true
     }
 
-    /// How long the cursor rests against the top edge before the line comes
-    /// down. Short enough to feel instant, long enough that a quick trip to
-    /// the menu bar does not trigger it.
-    private static let revealDelay: TimeInterval = 0.25
+    /// A narrow target or the very top edge signals intent. Elsewhere in
+    /// the full menu bar, allow time to reach a menu without opening the line.
+    private static func revealDelay(at point: NSPoint, on screen: NSScreen) -> TimeInterval {
+        if hoverTriggerArea == .menuBar && screen.frame.maxY - point.y > 2 { return 0.25 }
+        return 0.05
+    }
 
     /// The menu bar strip at the top of a screen. With an auto-hiding menu
     /// bar the visible frame reaches the top, so the system thickness is used.
@@ -558,22 +586,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let inHoverTrigger = screenUnderPointer.map { NSMouseInRect(mouse, Self.hoverTriggerBand(of: $0), false) } ?? false
         if !inHoverTrigger { menuBarSuppressed = false }
 
-        // If WindowServer left the panel hidden/on the old Space, return to the
-        // hover path instead of indefinitely treating an invisible line as open.
-        if isRevealed && !GrabView.isDragging && !GrabView.isShowingMenu,
-           (!panel.isVisible || !panel.isOnActiveSpace) {
-            setRevealed(false)
-            refresh()
-        }
-
-        guard isRevealed else {
+        // WindowServer can temporarily report the panel off-Space during a
+        // switch. A deliberate hover may re-order it without reversing the slide.
+        let needsHoverReveal = !isRevealed || (inHoverTrigger && !GrabView.isDragging
+            && !GrabView.isShowingMenu && (!panel.isVisible || !panel.isOnActiveSpace))
+        if needsHoverReveal {
             // Resting in the menu bar brings the line down on that screen.
             // Pushing against the top edge is part of it, and it also works
             // when another display sits above and the pointer never stops.
             if Self.opensFromMenuBar, let screen = screenUnderPointer, inHoverTrigger, !menuBarSuppressed {
                 let since = hotZoneSince ?? now
                 hotZoneSince = since
-                if now.timeIntervalSince(since) >= Self.revealDelay {
+                if now.timeIntervalSince(since) >= Self.revealDelay(at: mouse, on: screen) {
                     hotZoneSince = nil
                     // A different Space on the same display can have a different
                     // menu-bar/visible frame. Always place for this reveal.

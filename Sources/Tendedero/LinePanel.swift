@@ -10,10 +10,13 @@ final class LinePanel: NSPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
+        // LineView animates the slide. AppKit should only map the window.
+        animationBehavior = .none
         level = .statusBar
-        // Every Space, full screen ones included. Whether the line comes down
-        // over a full screen app is up to the user, see FullScreen.showLineOver.
-        collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+        // The same panel is ordered out between reveals. Bring it to the
+        // foreground application's Space when it is ordered back in.
+        collectionBehavior = [.moveToActiveSpace, .canJoinAllApplications, .fullScreenAuxiliary,
+                              .stationary, .ignoresCycle]
         hidesOnDeactivate = false
         isMovable = false
         becomesKeyOnlyIfNeeded = true
@@ -37,10 +40,9 @@ final class LinePanel: NSPanel {
 
     /// Re-order a nonactivating auxiliary panel without switching the user's Space.
     func showOnCurrentSpace() {
-        level = .statusBar
-        if !isOnActiveSpace {
+        if isVisible {
+            guard !isOnActiveSpace else { return }
             orderOut(nil)
-            collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
         }
         orderFrontRegardless()
     }
